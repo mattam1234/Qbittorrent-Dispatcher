@@ -35,16 +35,17 @@ class QbittorrentNodeClient:
 	def fetch_state(self) -> NodeState:
 		"""Fetch current metrics for the node using qBittorrent Web API.
 
-		Uses sync.maindata, transfer.info, and torrents.info as requested.
+		Uses a single sync.maindata call for disk space and transfer rate
+		(its server_state mirrors transfer.info, so that call is redundant)
+		plus one unfiltered torrents.info call, classifying torrents
+		locally instead of issuing one filtered request per status.
 		"""
 
 		self._ensure_authenticated()
 
 		try:
 			maindata = self._client.sync_maindata()
-			transfer_info = self._client.transfer_info()
-			torrents_downloading = self._client.torrents_info(status_filter="downloading")
-			torrents_paused = self._client.torrents_info(status_filter="paused")
+			torrents = self._client.torrents_info()
 		except Exception:
 			logger.exception("Failed to fetch state from node", extra={"node": self.config.name})
 			raise
@@ -58,16 +59,27 @@ class QbittorrentNodeClient:
 		else:
 			free_disk_gb = None
 
-		dl_speed_bytes = transfer_info.get("dl_info_speed", 0) if isinstance(transfer_info, dict) else 0
+		dl_speed_bytes = server_state.get("dl_info_speed", 0) if isinstance(server_state, dict) else 0
 		if isinstance(dl_speed_bytes, (int, float)):
 			global_download_rate_mbps = float(dl_speed_bytes) * 8.0 / 1_000_000.0
 		else:
 			global_download_rate_mbps = 0.0
 
+		active_downloads = 0
+		paused_downloads = 0
+		for torrent in torrents or []:
+			state = getattr(torrent, "state", None)
+			is_paused = bool(getattr(state, "is_paused", False))
+			is_downloading = bool(getattr(state, "is_downloading", False))
+			if is_paused:
+				paused_downloads += 1
+			elif is_downloading:
+				active_downloads += 1
+
 		return NodeState(
 			free_disk_gb=free_disk_gb,
-			active_downloads=len(list(torrents_downloading or [])),
-			paused_downloads=len(list(torrents_paused or [])),
+			active_downloads=active_downloads,
+			paused_downloads=paused_downloads,
 			global_download_rate_mbps=global_download_rate_mbps,
 		)
 
