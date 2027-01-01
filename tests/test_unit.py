@@ -363,6 +363,71 @@ class TestDispatcherScoring:
         assert decision.reason == "no_eligible_nodes"
 
 
+# ─── qBittorrent client perf tests ────────────────────────────────────────────
+
+class TestQbClientFetchState:
+    """fetch_state should batch into one sync_maindata + one torrents_info call."""
+
+    def _make_client(self):
+        from app.config import NodeConfig
+        from app.qb_client import QbittorrentNodeClient
+
+        node = NodeConfig(name="n1", url="http://x:8080", username="u", password="p")
+        client = QbittorrentNodeClient(node)
+        client._client = MagicMock()
+        client._client.is_logged_in = True
+        return client
+
+    @staticmethod
+    def _torrent(state_value: str):
+        from qbittorrentapi import TorrentStates
+
+        torrent = MagicMock()
+        torrent.state = TorrentStates(state_value)
+        return torrent
+
+    def test_fetch_state_counts_and_batches_calls(self):
+        client = self._make_client()
+        client._client.sync_maindata.return_value = {
+            "server_state": {
+                "free_space_on_disk": 10 * (1024 ** 3),
+                "dl_info_speed": 1_000_000,  # 1 MB/s -> 8 Mbps
+            }
+        }
+        client._client.torrents_info.return_value = [
+            self._torrent("downloading"),
+            self._torrent("stalledDL"),
+            self._torrent("pausedDL"),
+            self._torrent("pausedUP"),
+            self._torrent("uploading"),  # neither active nor paused for our purposes
+        ]
+
+        state = client.fetch_state()
+
+        assert state.free_disk_gb == pytest.approx(10.0)
+        assert state.global_download_rate_mbps == pytest.approx(8.0)
+        assert state.active_downloads == 2  # downloading, stalledDL
+        assert state.paused_downloads == 2  # pausedDL, pausedUP
+
+        # Batching: one maindata call, one unfiltered torrents_info call.
+        # No transfer_info() call and no per-status-filter torrents_info() calls.
+        client._client.sync_maindata.assert_called_once()
+        client._client.torrents_info.assert_called_once_with()
+        client._client.transfer_info.assert_not_called()
+
+    def test_fetch_state_missing_free_space(self):
+        client = self._make_client()
+        client._client.sync_maindata.return_value = {"server_state": {}}
+        client._client.torrents_info.return_value = []
+
+        state = client.fetch_state()
+
+        assert state.free_disk_gb is None
+        assert state.active_downloads == 0
+        assert state.paused_downloads == 0
+        assert state.global_download_rate_mbps == 0.0
+
+
 # ─── Request tracker tests ────────────────────────────────────────────────────
 
 class TestRequestTracker:
